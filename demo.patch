@@ -272,8 +272,8 @@
 +                        .exclusively(before: TapGesture())
 +                        .onEnded { result in
 +                            switch result {
-+                            case .first(true):
-+                                longPressAction()
++                            case .first(let completed):
++                                if completed { longPressAction() }
 +                            case .second(_):
 +                                action?()
 +                            }
