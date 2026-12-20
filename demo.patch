@@ -1,0 +1,396 @@
+--- a/ios/Features/Wallet/Sources/Scenes/WalletScene.swift
++++ b/ios/Features/Wallet/Sources/Scenes/WalletScene.swift
+@@ -11,6 +11,8 @@
+ 
+ public struct WalletScene: View {
+     private var model: WalletSceneViewModel
++    @State private var isPresentingVisualCoinGenerator = false
++    @State private var visualCoins = VisualCoinStore.load()
+ 
+     public init(model: WalletSceneViewModel) {
+         self.model = model
+@@ -22,6 +24,12 @@
+         let pinnedAssets = model.assets.assets(ids: state.pinnedAssetIds)
+ 
+         List {
++            Section {
++                Label("DEMO BUILD — test assets are not real funds", systemImage: "info.circle")
++                    .font(.footnote.weight(.semibold))
++                    .foregroundStyle(.orange)
++                Button("Add demo asset") { isPresentingVisualCoinGenerator = true }
++            }
+             Section {} header: {
+                 ValueHeaderView(
+                     header: state.header.valueHeader,
+@@ -30,6 +38,7 @@
+                     onHeaderAction: model.onHeaderAction,
+                     onSubtitleAction: model.onSelectPortfolio,
+                     onInfoAction: model.onSelectWatchWalletInfo,
++                    onReceiveLongPress: { isPresentingVisualCoinGenerator = true },
+                 )
+                 .padding(.top, .space6)
+             }
+@@ -59,6 +68,43 @@
+                     )
+                 }
+                 .listRowInsets(.zero)
++            }
++
++            if !visualCoins.isEmpty {
++                Section {
++                    ForEach(visualCoins) { coin in
++                        HStack(spacing: .medium) {
++                            VStack(alignment: .leading, spacing: .small) {
++                                Text(coin.name)
++                                    .font(.app.body)
++                                Text("\(coin.quantity.formatted(.number.precision(.fractionLength(0...8)))) \(coin.symbol)")
++                                    .font(.app.footnote)
++                                    .foregroundStyle(.secondary)
++                                    .monospacedDigit()
++                            }
++                            Spacer()
++                            VStack(alignment: .trailing, spacing: .small) {
++                                Text(coin.usdValue, format: .currency(code: "USD"))
++                                    .font(.app.body)
++                                    .monospacedDigit()
++                                Text("DEMO")
++                                    .font(.caption2.weight(.bold))
++                                    .foregroundStyle(.orange)
++                            }
++                        }
++                        .swipeActions {
++                            Button(role: .destructive) {
++                                visualCoins.removeAll { $0.id == coin.id }
++                                VisualCoinStore.save(visualCoins)
++                            } label: {
++                                Label("Delete", systemImage: "trash")
++                            }
++                        }
++                    }
++                } header: {
++                    Text("DEMO ASSETS — NOT REAL FUNDS")
++                }
++                .listRowInsets(.assetListRowInsets)
+             }
+ 
+             if !pinnedAssets.isEmpty {
+@@ -115,6 +161,12 @@
+         .refreshable {
+             await model.load()
+         }
++        .sheet(isPresented: $isPresentingVisualCoinGenerator) {
++            VisualCoinGeneratorScene { coin in
++                visualCoins.append(coin)
++                VisualCoinStore.save(visualCoins)
++            }
++        }
+         .taskOnce {
+             Task { await model.loadOnce() }
+         }
+--- /dev/null
++++ b/ios/Features/Wallet/Sources/Scenes/VisualCoinGeneratorScene.swift
+@@ -0,0 +1,95 @@
++// Copyright (c). Gem Wallet. All rights reserved.
++
++import SwiftUI
++
++struct VisualCoinGeneratorScene: View {
++    private struct CoinOption: Identifiable {
++        let id: String
++        let name: String
++        let symbol: String
++        let demoUnitPrice: Double
++    }
++
++    private let coins = [
++        CoinOption(id: "btc", name: "Bitcoin", symbol: "BTC", demoUnitPrice: 90000),
++        CoinOption(id: "bnb", name: "BNB", symbol: "BNB", demoUnitPrice: 600),
++        CoinOption(id: "base", name: "Base (ETH)", symbol: "ETH", demoUnitPrice: 3000),
++        CoinOption(id: "trx", name: "TRON", symbol: "TRX", demoUnitPrice: 0.25),
++        CoinOption(id: "gram", name: "Gram", symbol: "GRAM", demoUnitPrice: 0.01),
++        CoinOption(id: "sol", name: "Solana", symbol: "SOL", demoUnitPrice: 150),
++    ]
++
++    let onAdd: (VisualCoin) -> Void
++    @Environment(\.dismiss) private var dismiss
++    @State private var selectedCoinID = "btc"
++    @State private var amount = "1000"
++
++    private var selectedCoin: CoinOption {
++        coins.first(where: { $0.id == selectedCoinID }) ?? coins[0]
++    }
++
++    private var usdAmount: Double {
++        Double(amount.replacingOccurrences(of: ",", with: ".")) ?? 0
++    }
++
++    private var quantity: Double {
++        usdAmount / selectedCoin.demoUnitPrice
++    }
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("Coin") {
++                    Picker("Asset", selection: $selectedCoinID) {
++                        ForEach(coins) { coin in
++                            Text("\(coin.name) (\(coin.symbol))").tag(coin.id)
++                        }
++                    }
++                }
++
++                Section("Amount") {
++                    HStack {
++                        Text("$")
++                        TextField("USD amount", text: $amount)
++                            .keyboardType(.decimalPad)
++                    }
++                    LabeledContent("Estimated demo quantity") {
++                        Text(quantity.formatted(.number.precision(.fractionLength(0...8))))
++                            .monospacedDigit()
++                    }
++                    LabeledContent("Asset") {
++                        Text(selectedCoin.symbol)
++                    }
++                }
++
++                Section {
++                    Label("DEMO ONLY — these coins are stored locally and are not blockchain assets. They cannot be sent, swapped, or withdrawn.", systemImage: "info.circle")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
++                    Text("Illustrative reference prices are used only to calculate the visual quantity. They are not live market prices.")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
++                }
++            }
++            .navigationTitle("Visual Coin Generator")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    Button("Cancel") { dismiss() }
++                }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Add") {
++                        onAdd(VisualCoin(
++                            symbol: selectedCoin.symbol,
++                            name: selectedCoin.name,
++                            quantity: quantity,
++                            usdValue: usdAmount,
++                        ))
++                        dismiss()
++                    }
++                    .disabled(usdAmount <= 0 || !usdAmount.isFinite || !quantity.isFinite)
++                }
++            }
++        }
++    }
++}
+--- /dev/null
++++ b/ios/Features/Wallet/Sources/Types/VisualCoin.swift
+@@ -0,0 +1,35 @@
++// Copyright (c). Gem Wallet. All rights reserved.
++
++import Foundation
++
++struct VisualCoin: Codable, Identifiable, Sendable {
++    let id: UUID
++    let symbol: String
++    let name: String
++    let quantity: Double
++    let usdValue: Double
++
++    init(symbol: String, name: String, quantity: Double, usdValue: Double) {
++        id = UUID()
++        self.symbol = symbol
++        self.name = name
++        self.quantity = quantity
++        self.usdValue = usdValue
++    }
++}
++
++enum VisualCoinStore {
++    private static let storageKey = "gemwallet.visualCoins.demo.v1"
++
++    static func load() -> [VisualCoin] {
++        guard let data = UserDefaults.standard.data(forKey: storageKey),
++              let coins = try? JSONDecoder().decode([VisualCoin].self, from: data)
++        else { return [] }
++        return coins
++    }
++
++    static func save(_ coins: [VisualCoin]) {
++        guard let data = try? JSONEncoder().encode(coins) else { return }
++        UserDefaults.standard.set(data, forKey: storageKey)
++    }
++}
+--- a/ios/Packages/Components/Sources/Buttons/RoundButton.swift
++++ b/ios/Packages/Components/Sources/Buttons/RoundButton.swift
+@@ -8,42 +8,69 @@
+     let image: Image
+     let isEnabled: Bool
+     var action: (() -> Void)?
++    var longPressAction: (() -> Void)?
+ 
+     public init(
+         title: String,
+         image: Image,
+         isEnabled: Bool = true,
++        longPressAction: (() -> Void)? = nil,
+         action: (() -> Void)? = nil,
+     ) {
+         self.action = action
++        self.longPressAction = longPressAction
+         self.image = image
+         self.isEnabled = isEnabled
+         self.title = title
+     }
+ 
+     public var body: some View {
+-        Button {
+-            action?()
+-        } label: {
+-            VStack(alignment: .center) {
+-                image
+-                    .font(.app.title3)
+-                    .foregroundStyle(Colors.whiteSolid)
+-                    .frame(size: 48)
+-                    .background(Colors.blue)
+-                    .clipShape(Circle())
+-                    .opacity(isEnabled ? 1 : .medium)
+-                    .liquidGlass()
+-                Text(title)
+-                    .allowsTightening(true)
+-                    .truncationMode(.tail)
+-                    .foregroundStyle(Colors.secondaryText)
+-                    .font(.app.body)
+-                    .lineLimit(1)
++        if let longPressAction {
++            label
++                .contentShape(Rectangle())
++                .gesture(
++                    LongPressGesture(minimumDuration: 0.7)
++                        .exclusively(before: TapGesture())
++                        .onEnded { result in
++                            switch result {
++                            case .first(true):
++                                longPressAction()
++                            case .second(_):
++                                action?()
++                            }
++                        },
++                )
++                .disabled(!isEnabled)
++                .accessibilityAddTraits(.isButton)
++                .accessibilityAction { action?() }
++        } else {
++            Button {
++                action?()
++            } label: {
++                label
+             }
++            .disabled(!isEnabled)
++            .buttonStyle(.borderless)
+         }
+-        .disabled(!isEnabled)
+-        .buttonStyle(.borderless)
++    }
++
++    private var label: some View {
++        VStack(alignment: .center) {
++            image
++                .font(.app.title3)
++                .foregroundStyle(Colors.whiteSolid)
++                .frame(size: 48)
++                .background(Colors.blue)
++                .clipShape(Circle())
++                .opacity(isEnabled ? 1 : .medium)
++                .liquidGlass()
++            Text(title)
++                .allowsTightening(true)
++                .truncationMode(.tail)
++                .foregroundStyle(Colors.secondaryText)
++                .font(.app.body)
++                .lineLimit(1)
++        }
+     }
+ }
+ 
+--- a/ios/Packages/PrimitivesComponents/Sources/Components/HeaderButtonsView.swift
++++ b/ios/Packages/PrimitivesComponents/Sources/Components/HeaderButtonsView.swift
+@@ -14,6 +14,7 @@
+     private let menuTitle: String?
+     private let menuItems: [ActionMenuItemType]
+     private var action: HeaderButtonActionHandler?
++    private let onReceiveLongPress: (() -> Void)?
+ 
+     var maxWidth: CGFloat {
+         buttons.count > 3 ? 84 : 94
+@@ -24,11 +25,13 @@
+         menuTitle: String? = nil,
+         menuItems: [ActionMenuItemType] = [],
+         action: HeaderButtonActionHandler? = nil,
++        onReceiveLongPress: (() -> Void)? = nil,
+     ) {
+         self.buttons = buttons
+         self.menuTitle = menuTitle
+         self.menuItems = menuItems
+         self.action = action
++        self.onReceiveLongPress = onReceiveLongPress
+     }
+ 
+     public var body: some View {
+@@ -39,6 +42,11 @@
+         }
+     }
+ 
++    private func isReceive(_ action: GemHeaderButtonAction) -> Bool {
++        if case .receive = action { return true }
++        return false
++    }
++
+     private func buttonView(for button: GemHeaderButton) -> some View {
+         Group {
+             switch button.action {
+@@ -47,6 +55,7 @@
+                     title: button.kind.title,
+                     image: button.kind.image,
+                     isEnabled: button.isEnabled,
++                    longPressAction: isReceive(button.action) ? onReceiveLongPress : nil,
+                 ) {
+                     action?(button.action)
+                 }
+--- a/ios/Packages/PrimitivesComponents/Sources/Components/ValueHeaderView.swift
++++ b/ios/Packages/PrimitivesComponents/Sources/Components/ValueHeaderView.swift
+@@ -52,6 +52,7 @@
+     private let onHeaderAction: HeaderButtonActionHandler?
+     private let onSubtitleAction: VoidAction
+     private let onInfoAction: VoidAction
++    private let onReceiveLongPress: (() -> Void)?
+ 
+     public init(
+         header model: ValueHeader,
+@@ -61,6 +62,7 @@
+         onHeaderAction: HeaderButtonActionHandler?,
+         onSubtitleAction: VoidAction = nil,
+         onInfoAction: VoidAction,
++        onReceiveLongPress: (() -> Void)? = nil,
+     ) {
+         self.model = model
+         _isPrivacyEnabled = isPrivacyEnabled
+@@ -69,6 +71,7 @@
+         self.onHeaderAction = onHeaderAction
+         self.onSubtitleAction = onSubtitleAction
+         self.onInfoAction = onInfoAction
++        self.onReceiveLongPress = onReceiveLongPress
+     }
+ 
+     public var body: some View {
+@@ -120,7 +123,7 @@
+                 .accessibilityIdentifier("watchWalletBanner")
+ 
+             case false:
+-                HeaderButtonsView(buttons: model.buttons, action: onHeaderAction)
++                HeaderButtonsView(buttons: model.buttons, action: onHeaderAction, onReceiveLongPress: onReceiveLongPress)
+                     .padding(.top, .space8)
+             }
+         }
