@@ -1,0 +1,70 @@
+name: Build Visual Demo IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Checkout reviewed demo patch
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Checkout official pinned source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          repository: gemwalletcom/wallet
+          ref: b2aa05a7ab1428ac183f1767818e8f0def31dcd0
+          path: source
+          submodules: true
+          persist-credentials: false
+      - name: Apply reviewed demo patch
+        working-directory: source
+        run: |
+          git apply --check ../demo.patch
+          git apply ../demo.patch
+      - name: Select Xcode 27.2
+        run: sudo xcode-select -s /Applications/Xcode_27.2.app
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
+        with:
+          just-version: "1.50.0"
+      - name: Install iOS toolchains
+        working-directory: source/ios
+        run: just install-toolchains
+      - name: Build Gemstone
+        working-directory: source/ios
+        env:
+          GEMSTONE_IOS_TARGETS: aarch64-apple-ios
+        run: just generate-stone release
+      - name: Resolve Swift packages
+        working-directory: source/ios
+        run: just spm-resolve
+      - name: Archive unsigned demo app
+        working-directory: source/ios
+        run: |
+          set -euo pipefail
+          xcodebuild -project Gem.xcodeproj -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages -scheme Gem -configuration Release -sdk iphoneos -destination "generic/platform=iOS" -archivePath build/DerivedData/Gem.xcarchive APP_BUNDLE_ID=com.gemwallet.visualdemo INFOPLIST_KEY_CFBundleDisplayName=DEMO CODE_SIGNING_ALLOWED=NO archive
+      - name: Verify and package unsigned IPA
+        working-directory: source/ios
+        run: |
+          set -euo pipefail
+          mkdir -p build/ipa/Payload
+          cp -R build/DerivedData/Gem.xcarchive/Products/Applications/Gem.app build/ipa/Payload/
+          app=build/ipa/Payload/Gem.app
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName DEMO' "$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = com.gemwallet.visualdemo
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")" = DEMO
+          file "$app/Gem" | grep -E 'Mach-O.*arm64'
+          cd build/ipa
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload Gem-Visual-Demo-unsigned.ipa
+          unzip -tq Gem-Visual-Demo-unsigned.ipa
+      - name: Upload unsigned demo IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gem-Visual-Demo-unsigned-IPA
+          path: source/ios/build/ipa/Gem-Visual-Demo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
