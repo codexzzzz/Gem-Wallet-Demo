@@ -1,0 +1,775 @@
+name: Offline Gem iOS
+on:
+  push:
+    branches: [offline-demo-ios-20261220]
+    paths: ['.github/workflows/offline-demo.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      GEMSTONE_IOS_TARGETS: aarch64-apple-ios
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - name: Fetch pinned upstream Gem Wallet
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          repository: gemwalletcom/wallet
+          ref: e2221abd49b788bfddf2f4ab32c4ddb9fea832ef
+          submodules: true
+          persist-credentials: false
+      - name: Apply local-only demo and test input rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e2221abd49b788bfddf2f4ab32c4ddb9fea832ef
+          xcodebuild -version
+          cat > "$RUNNER_TEMP/offline.patch" <<'PATCH'
+          diff --git a/ios/Features/Transfer/Sources/Scenes/RecipientScene.swift b/ios/Features/Transfer/Sources/Scenes/RecipientScene.swift
+          index 7dfc44ea2b7ac8c3f00d12392aaa63d59dd02982..3d6489d74c37ef0c95783cce844f1a20457b8a4e 100644
+          --- a/ios/Features/Transfer/Sources/Scenes/RecipientScene.swift
+          +++ b/ios/Features/Transfer/Sources/Scenes/RecipientScene.swift
+          @@ -122,3 +122,77 @@ extension RecipientScene {
+                   model.onContinue()
+               }
+           }
+          +
+          +// Modified 2026-12-20. This route has no wallet, transfer service, address resolver or history.
+          +extension RecipientScene {
+          +    public struct Offline: View {
+          +        let symbol: String
+          +        let network: String
+          +        let places: Int
+          +
+          +        @Environment(\.dismiss) private var dismiss
+          +        @State private var address = ""
+          +        @State private var amount = ""
+          +        @State private var showingError = false
+          +        private enum Input: Hashable { case recipient, quantity }
+          +        @FocusState private var input: Input?
+          +
+          +        public init(symbol: String, network: String, places: Int) {
+          +            self.symbol = symbol
+          +            self.network = network
+          +            self.places = places
+          +        }
+          +
+          +        private var canSubmit: Bool {
+          +            OfflineAmount.canSubmit(address: address, amount: amount, places: places)
+          +        }
+          +
+          +        public var body: some View {
+          +            NavigationStack {
+          +                List {
+          +                    Section {
+          +                        ListItemView(title: symbol + " DEMO", subtitle: network)
+          +                    }
+          +                    Section("Адрес получателя") {
+          +                        TextField("Вставь адрес", text: $address, axis: .vertical)
+          +                            .lineLimit(1...4)
+          +                            .focused($input, equals: .recipient)
+          +                            .textInputAutocapitalization(.never)
+          +                            .autocorrectionDisabled()
+          +                            .privacySensitive()
+          +                            .accessibilityIdentifier("addressInputField")
+          +                    }
+          +                    Section("Сумма в " + symbol) {
+          +                        TextField("0", text: $amount)
+          +                            .keyboardType(.decimalPad)
+          +                            .focused($input, equals: .quantity)
+          +                            .accessibilityIdentifier("demo.sendAmount")
+          +                    }
+          +                }
+          +                .safeAreaButton {
+          +                    StateButton(text: "Отправить", state: canSubmit ? .normal : .disabled) {
+          +                        guard canSubmit else { return }
+          +                        input = nil
+          +                        showingError = true
+          +                    }
+          +                }
+          +                .scrollDismissesKeyboard(.interactively)
+          +                .listSectionSpacing(.compact)
+          +                .navigationTitle("Отправить")
+          +                .navigationBarTitleDisplayMode(.inline)
+          +                .toolbar {
+          +                    ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } }
+          +                }
+          +                .alert("Неизвестная ошибка", isPresented: $showingError) {
+          +                    Button("ОК", role: .cancel) { dismiss() }
+          +                } message: {
+          +                    Text("DEMO · Транзакция не отправлена.")
+          +                }
+          +            }
+          +            .onDisappear {
+          +                address = ""
+          +                amount = ""
+          +            }
+          +        }
+          +    }
+          +}
+          diff --git a/ios/Features/Wallet/Sources/Scenes/WalletScene.swift b/ios/Features/Wallet/Sources/Scenes/WalletScene.swift
+          index 49d29ff670adf4a3e4975e3d951ac6c9b33ddfd0..657c61483d8674d008283ed9230f17232514eab3 100644
+          --- a/ios/Features/Wallet/Sources/Scenes/WalletScene.swift
+          +++ b/ios/Features/Wallet/Sources/Scenes/WalletScene.swift
+          @@ -1,5 +1,11 @@
+           // Copyright (c). Gem Wallet. All rights reserved.
+           
+          +// Modified 2026-12-20. Local state is isolated from the wallet service.
+          +import Foundation
+          +import struct Gemstone.GemAssetIcon
+          +import struct Gemstone.GemAssetItemRow
+          +import struct Gemstone.GemHeaderButton
+          +import struct Gemstone.GemRowText
+           import Assets
+           import Components
+           import NFT
+          @@ -10,18 +16,33 @@ import Style
+           import SwiftUI
+           
+           public struct WalletScene: View {
+          -    private var model: WalletSceneViewModel
+          +    private let model: WalletSceneViewModel?
+          +    private let offlineSend: (OfflineCoin) -> Void
+           
+               public init(model: WalletSceneViewModel) {
+                   self.model = model
+          +        offlineSend = { _ in }
+          +    }
+          +
+          +    public init(offlineSend: @escaping (OfflineCoin) -> Void) {
+          +        model = nil
+          +        self.offlineSend = offlineSend
+               }
+           
+               public var body: some View {
+          +        if let model {
+          +            connected(model)
+          +        } else {
+          +            OfflinePortfolio(send: offlineSend)
+          +        }
+          +    }
+          +
+          +    private func connected(_ model: WalletSceneViewModel) -> some View {
+                   @Bindable var preferences = model.observablePreferences
+                   let state = model.homeState
+                   let pinnedAssets = model.assets.assets(ids: state.pinnedAssetIds)
+           
+          -        List {
+          +        return List {
+                       Section {} header: {
+                           ValueHeaderView(
+                               header: state.header.valueHeader,
+          @@ -94,7 +115,7 @@ public struct WalletScene: View {
+                           }
+                       } footer: {
+                           if !state.showCollections {
+          -                    manageTokensButton
+          +                    manageTokensButton(model)
+                           }
+                       }
+                       .listRowInsets(.assetListRowInsets)
+          @@ -105,7 +126,7 @@ public struct WalletScene: View {
+                           } header: {
+                               HeaderNavigationLinkView(title: model.collectionsTitle, destination: Scenes.Collections())
+                           } footer: {
+          -                    manageTokensButton
+          +                    manageTokensButton(model)
+                           }
+                           .listRowInsets(.assetListRowInsets)
+                       }
+          @@ -121,7 +142,7 @@ public struct WalletScene: View {
+           // MARK: - UI
+           
+           extension WalletScene {
+          -    private var manageTokensButton: some View {
+          +    private func manageTokensButton(_ model: WalletSceneViewModel) -> some View {
+                   ListButton(
+                       title: model.manageTokenTitle,
+                       image: model.manageImage,
+          @@ -132,3 +153,232 @@ extension WalletScene {
+                   .frame(maxWidth: .infinity, alignment: .center)
+               }
+           }
+          +
+          +// MARK: - Offline data source for the existing wallet components
+          +
+          +extension WalletScene {
+          +    public enum OfflineCoin: String, CaseIterable, Identifiable, Sendable {
+          +        case litecoin = "LTC", bitcoin = "BTC", ethereum = "ETH", smartChain = "BNB"
+          +        case solana = "SOL", tron = "TRX", tether = "USDT"
+          +
+          +        public var id: String { network + "/" + rawValue }
+          +        public var symbol: String { rawValue }
+          +        public var network: String {
+          +            switch self {
+          +            case .litecoin: "Litecoin"
+          +            case .bitcoin: "Bitcoin"
+          +            case .ethereum: "Ethereum"
+          +            case .smartChain: "BNB Chain"
+          +            case .solana: "Solana"
+          +            case .tron: "TRON"
+          +            case .tether: "TRON · TRC-20"
+          +            }
+          +        }
+          +        public var places: Int {
+          +            switch self {
+          +            case .litecoin, .bitcoin: 8
+          +            case .ethereum, .smartChain: 18
+          +            case .solana: 9
+          +            case .tron, .tether: 6
+          +            }
+          +        }
+          +        var name: String { self == .tether ? "Tether" : network }
+          +        var icon: GemAssetIcon {
+          +            let chain: Primitives.Chain = switch self {
+          +            case .litecoin: .litecoin
+          +            case .bitcoin: .bitcoin
+          +            case .ethereum: .ethereum
+          +            case .smartChain: .smartChain
+          +            case .solana: .solana
+          +            case .tron, .tether: .tron
+          +            }
+          +            return GemAssetIcon(
+          +                image: self == .tether ? .localToken(token: .usdt) : .local(chain: chain.rawValue),
+          +                badge: self == .tether ? chain.rawValue : nil,
+          +                placeholder: symbol
+          +            )
+          +        }
+          +    }
+          +}
+          +
+          +private typealias LocalCoin = WalletScene.OfflineCoin
+          +
+          +private struct OfflineHolding: Codable {
+          +    let amount: Decimal
+          +    let price: Decimal
+          +    var value: Decimal { amount * price }
+          +    var fiat: String { Self.usd(value) }
+          +
+          +    static func usd(_ value: Decimal) -> String {
+          +        value.formatted(.currency(code: "USD").precision(.fractionLength(2)))
+          +    }
+          +
+          +    func row(for coin: LocalCoin) -> GemAssetItemRow {
+          +        GemAssetItemRow(
+          +            icon: coin.icon,
+          +            title: coin.name,
+          +            titleExtra: "DEMO",
+          +            subtitle: GemRowText(text: .text(text: price > 0 ? Self.usd(price) : coin.symbol), tone: .neutral),
+          +            subtitleExtra: nil,
+          +            trailing: .value(
+          +                value: GemRowText(text: .text(text: NSDecimalNumber(decimal: amount).stringValue + " " + coin.symbol), tone: .plain),
+          +                extra: price > 0 ? GemRowText(text: .text(text: fiat), tone: .neutral) : nil
+          +            ),
+          +            masksBalance: true
+          +        )
+          +    }
+          +}
+          +
+          +private struct OfflinePortfolio: View {
+          +    let send: (LocalCoin) -> Void
+          +
+          +    @AppStorage("local.demo.holdings.v1") private var saved = Data()
+          +    @Environment(\.scenePhase) private var phase
+          +    @State private var taps = OfflineTaps()
+          +    @State private var editing: LocalCoin?
+          +    @State private var choosing = false
+          +    @State private var hidden = false
+          +
+          +    private var holdings: [String: OfflineHolding] {
+          +        (try? JSONDecoder().decode([String: OfflineHolding].self, from: saved)) ?? [:]
+          +    }
+          +
+          +    private func holding(_ coin: LocalCoin) -> OfflineHolding {
+          +        holdings[coin.id] ?? OfflineHolding(amount: 0, price: coin == .tether ? 1 : 0)
+          +    }
+          +
+          +    private var header: ValueHeader {
+          +        let total = LocalCoin.allCases.reduce(Decimal.zero) { $0 + holding($1).value }
+          +        return ValueHeader(
+          +            title: OfflineHolding.usd(total),
+          +            buttons: [
+          +                GemHeaderButton(kind: .send, action: .send(assetId: nil), isEnabled: true),
+          +                GemHeaderButton(kind: .receive, action: .receive(assetId: nil), isEnabled: false),
+          +                GemHeaderButton(kind: .buy, action: .buy(assetId: nil), isEnabled: false),
+          +                GemHeaderButton(kind: .swap, action: .swap(payAssetId: nil, receiveAssetId: nil), isEnabled: false)
+          +            ]
+          +        )
+          +    }
+          +
+          +    var body: some View {
+          +        List {
+          +            Section {} header: {
+          +                ValueHeaderView(
+          +                    header: header,
+          +                    isPrivacyEnabled: $hidden,
+          +                    titleActionType: .privacyToggle,
+          +                    onHeaderAction: { action in
+          +                        if case .send = action { choosing = true }
+          +                    },
+          +                    onInfoAction: nil
+          +                )
+          +                .padding(.top, .space6)
+          +            }
+          +            .cleanListRow()
+          +
+          +            Section {
+          +                ForEach(LocalCoin.allCases) { coin in
+          +                    HStack {
+          +                        Button {
+          +                            if taps.register(coin.id, now: ProcessInfo.processInfo.systemUptime) {
+          +                                editing = coin
+          +                            }
+          +                        } label: {
+          +                            ListAssetItemView(row: holding(coin).row(for: coin), isPrivacyEnabled: $hidden)
+          +                                .contentShape(Rectangle())
+          +                        }
+          +                        .buttonStyle(.plain)
+          +                        .accessibilityIdentifier("demo.asset." + coin.symbol)
+          +                        .accessibilityHint("10 нажатий за 5 секунд для изменения количества")
+          +                        Button {
+          +                            choosing = false
+          +                            taps = OfflineTaps()
+          +                            send(coin)
+          +                        } label: {
+          +                            Image(systemName: "chevron.right")
+          +                                .font(.footnote.bold())
+          +                                .foregroundStyle(.secondary)
+          +                                .frame(width: 28, height: 44)
+          +                        }
+          +                        .buttonStyle(.borderless)
+          +                        .accessibilityLabel("Отправить " + coin.symbol)
+          +                    }
+          +                }
+          +            }
+          +            .listRowInsets(.assetListRowInsets)
+          +        }
+          +        .navigationTitle("Кошелёк № 1")
+          +        .listSectionSpacing(.compact)
+          +        .confirmationDialog("Выбери монету", isPresented: $choosing, titleVisibility: .visible) {
+          +            ForEach(LocalCoin.allCases) { coin in
+          +                Button(coin.name + " · " + coin.symbol + " DEMO") { send(coin) }
+          +            }
+          +            Button("Отмена", role: .cancel) {}
+          +        }
+          +        .sheet(item: $editing) { coin in
+          +            OfflineEditor(coin: coin, initial: holding(coin)) { updated in
+          +                var records = holdings
+          +                records[coin.id] = updated
+          +                guard let data = try? JSONEncoder().encode(records) else { return false }
+          +                saved = data
+          +                return true
+          +            }
+          +        }
+          +        .onChange(of: phase) { _, _ in taps = OfflineTaps() }
+          +        .onChange(of: choosing) { _, _ in taps = OfflineTaps() }
+          +    }
+          +}
+          +
+          +private struct OfflineEditor: View {
+          +    let coin: LocalCoin
+          +    let save: (OfflineHolding) -> Bool
+          +    @Environment(\.dismiss) private var dismiss
+          +    @State private var amount: String
+          +    @State private var price: String
+          +    @State private var failed = false
+          +
+          +    init(coin: LocalCoin, initial: OfflineHolding, save: @escaping (OfflineHolding) -> Bool) {
+          +        self.coin = coin
+          +        self.save = save
+          +        _amount = State(initialValue: initial.amount == 0 ? "" : NSDecimalNumber(decimal: initial.amount).stringValue)
+          +        _price = State(initialValue: initial.price == 0 ? "" : NSDecimalNumber(decimal: initial.price).stringValue)
+          +    }
+          +
+          +    private var record: OfflineHolding? {
+          +        guard let quantity = OfflineAmount.parse(amount, places: coin.places),
+          +              let dollars = OfflineAmount.parse(price.isEmpty ? "0" : price, places: 8)
+          +        else { return nil }
+          +        return OfflineHolding(amount: quantity, price: dollars)
+          +    }
+          +
+          +    var body: some View {
+          +        NavigationStack {
+          +            Form {
+          +                Section("Количество · " + coin.network) {
+          +                    TextField("0 " + coin.symbol, text: $amount)
+          +                        .keyboardType(.decimalPad)
+          +                        .accessibilityIdentifier("demo.quantity")
+          +                }
+          +                Section("Цена одной монеты в USD") {
+          +                    TextField("Без оценки", text: $price)
+          +                        .keyboardType(.decimalPad)
+          +                }
+          +                if failed {
+          +                    Text("Не удалось сохранить. Попробуй ещё раз.").foregroundStyle(.red)
+          +                }
+          +            }
+          +            .navigationTitle(coin.name + " DEMO")
+          +            .navigationBarTitleDisplayMode(.inline)
+          +            .toolbar {
+          +                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+          +                ToolbarItem(placement: .confirmationAction) {
+          +                    Button("Сохранить") {
+          +                        guard let record else { return }
+          +                        if save(record) { dismiss() } else { failed = true }
+          +                    }
+          +                    .disabled(record == nil)
+          +                }
+          +            }
+          +        }
+          +    }
+          +}
+          diff --git a/ios/Gem/App.swift b/ios/Gem/App.swift
+          index 266d82e55e487e0f80ecd72a60592c9a7e4768f8..390f70422611a95a7e15f269fdeee3ebbd8652f6 100644
+          --- a/ios/Gem/App.swift
+          +++ b/ios/Gem/App.swift
+          @@ -1,113 +1,24 @@
+           // Copyright (c). Gem Wallet. All rights reserved.
+          -
+          -import AppService
+          -import Components
+          -import GemstoneServices
+          -import Primitives
+          -import Settings
+          -import Store
+          +// Modified 2026-12-20. Offline launch only. Do not bootstrap wallet or device services.
+           import Style
+           import SwiftUI
+          +import struct Transfer.RecipientScene
+          +import struct Wallet.WalletScene
+           
+           @main
+           struct GemApp: App {
+          -    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+          -
+          -    private let resolver: AppResolver = .main
+          -
+          -    init() {
+          -        UNUserNotificationCenter.current().delegate = appDelegate
+          -    }
+          +    @State private var recipient: WalletScene.OfflineCoin?
+           
+               var body: some Scene {
+                   WindowGroup {
+          -            RootScene(
+          -                model: RootSceneViewModel(
+          -                    observablePreferences: resolver.services.observablePreferences,
+          -                    walletConnectorPresenter: resolver.services.walletConnectorPresenter,
+          -                    onstartService: resolver.services.onstartService,
+          -                    notificationsService: resolver.services.notificationsService,
+          -                    appLifecycleService: resolver.services.appLifecycleService,
+          -                    navigationRouter: resolver.services.navigationRouter,
+          -                    lockWindow: LockWindow(
+          -                        lockModel: resolver.services.lockModel,
+          -                        sceneWindow: { (UIApplication.shared.connectedScenes.first as? UIWindowScene).map(UIWindow.init(windowScene:)) },
+          -                    ),
+          -                    viewModelFactory: resolver.services.viewModelFactory,
+          -                    walletSessionService: resolver.services.walletSessionService,
+          -                    appUpdateService: resolver.services.appUpdateService,
+          -                    rateService: resolver.services.rateService,
+          -                    toastPresenter: resolver.services.toastPresenter,
+          -                ),
+          -            )
+          -            .databasePool(resolver.storages.db.dbPool)
+          -            .navigationBarTitleDisplayMode(.inline)
+          -            .tint(Colors.black)
+          -        }
+          -    }
+          -}
+          -
+          -class AppDelegate: NSObject, UIApplicationDelegate, UIWindowSceneDelegate {
+          -    func application(_: UIApplication, supportedInterfaceOrientationsFor _: UIWindow?) -> UIInterfaceOrientationMask {
+          -        OrientationLock.mask
+          -    }
+          -
+          -    func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+          -        let services = AppResolver.main.services
+          -        services.onstartService.configure()
+          -        services.appLifecycleService.launch()
+          -        return true
+          -    }
+          -
+          -    func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+          -        let token = deviceToken.map { String(format: "%02.2hhx", $0) }.joined()
+          -
+          -        Task {
+          -            do {
+          -                try AppResolver.main.services.devicePlatform.setPushToken(token)
+          -                try await AppResolver.main.services.deviceService.synchronizeIfNeeded()
+          -            } catch {
+          -                debugLog("Push token registration failed")
+          +            NavigationStack {
+          +                WalletScene(offlineSend: { recipient = $0 })
+          +                    .navigationBarTitleDisplayMode(.inline)
+                       }
+          +            .sheet(item: $recipient) { coin in
+          +                RecipientScene.Offline(symbol: coin.symbol, network: coin.network, places: coin.places)
+          +            }
+          +            .tint(Colors.black)
+                   }
+               }
+          -
+          -    func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
+          -        debugLog("didFailToRegisterForRemoteNotificationsWithError error: \(error)")
+          -    }
+          -
+          -    func application(_: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) {
+          -        Task { await AppResolver.main.services.navigationRouter.openNotification(userInfo: userInfo) }
+          -    }
+          -
+          -    func application(_: UIApplication, open url: URL, options _: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+          -        debugLog("url \(url)")
+          -        return true
+          -    }
+          -
+          -    func scene(_: UIScene, openURLContexts _: Set<UIOpenURLContext>) {}
+          -
+          -    func scene(_: UIScene, willConnectTo _: UISceneSession, options _: UIScene.ConnectionOptions) {}
+          -
+          -    func application(_: UIApplication, shouldAllowExtensionPointIdentifier extensionPointIdentifier: UIApplication.ExtensionPointIdentifier) -> Bool {
+          -        switch extensionPointIdentifier {
+          -        case .keyboard: false
+          -        default: true
+          -        }
+          -    }
+          -}
+          -
+          -extension AppDelegate: @preconcurrency UNUserNotificationCenterDelegate {
+          -    func userNotificationCenter(_: UNUserNotificationCenter, willPresent _: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+          -        completionHandler([.badge, .banner, .list, .sound])
+          -    }
+          -
+          -    func userNotificationCenter(
+          -        _: UNUserNotificationCenter,
+          -        didReceive response: UNNotificationResponse,
+          -        withCompletionHandler completionHandler: @escaping () -> Void,
+          -    ) {
+          -        Task { await AppResolver.main.services.navigationRouter.openNotification(userInfo: response.notification.request.content.userInfo) }
+          -        completionHandler()
+          -    }
+           }
+          diff --git a/ios/Gem/Resources/Gem.entitlements b/ios/Gem/Resources/Gem.entitlements
+          index 9b524e510f9ba8c4f87f8da85b0bc241b52265a8..a1f8ac62e38d8d5b1dfcce500c1c4a0951492b95 100644
+          --- a/ios/Gem/Resources/Gem.entitlements
+          +++ b/ios/Gem/Resources/Gem.entitlements
+          @@ -1,28 +1,6 @@
+           <?xml version="1.0" encoding="UTF-8"?>
+           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+           <plist version="1.0">
+          -<dict>
+          -	<key>aps-environment</key>
+          -	<string>production</string>
+          -	<key>com.apple.developer.associated-domains</key>
+          -	<array>
+          -		<string>applinks:gemwallet.com</string>
+          -	</array>
+          -	<key>com.apple.security.app-sandbox</key>
+          -	<true/>
+          -	<key>com.apple.security.application-groups</key>
+          -	<array>
+          -		<string>group.com.gemwallet.ios</string>
+          -	</array>
+          -	<key>com.apple.security.files.user-selected.read-only</key>
+          -	<true/>
+          -	<key>com.apple.security.network.client</key>
+          -	<true/>
+          -	<key>com.apple.security.personal-information.photos-library</key>
+          -	<true/>
+          -	<key>keychain-access-groups</key>
+          -	<array>
+          -		<string>$(AppIdentifierPrefix)com.gemwallet.ios</string>
+          -	</array>
+          -</dict>
+          +<!-- Offline variant 2026-12-20: no shared keychain, groups or push. -->
+          +<dict/>
+           </plist>
+          diff --git a/ios/Gem/Resources/Info.plist b/ios/Gem/Resources/Info.plist
+          index 642a744ae9e422f66f68ecd75554afa840767143..d397a4ddb7b702dbcc93fa9a5c217fba5fd29c51 100644
+          --- a/ios/Gem/Resources/Info.plist
+          +++ b/ios/Gem/Resources/Info.plist
+          @@ -28,38 +28,7 @@
+           		<string>zh-Hans</string>
+           		<string>zh-Hant</string>
+           	</array>
+          -	<key>CFBundleURLTypes</key>
+          -	<array>
+          -		<dict>
+          -			<key>CFBundleTypeRole</key>
+          -			<string>Viewer</string>
+          -			<key>CFBundleURLName</key>
+          -			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+          -			<key>CFBundleURLSchemes</key>
+          -			<array>
+          -				<string>gem</string>
+          -			</array>
+          -		</dict>
+          -		<dict>
+          -			<key>CFBundleTypeRole</key>
+          -			<string>Viewer</string>
+          -			<key>CFBundleURLName</key>
+          -			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+          -			<key>CFBundleURLSchemes</key>
+          -			<array>
+          -				<string>gemwallet</string>
+          -			</array>
+          -		</dict>
+          -	</array>
+          -	<key>LSApplicationQueriesSchemes</key>
+          -	<array>
+          -		<string>cydia</string>
+          -		<string>sileo</string>
+          -		<string>zbra</string>
+          -		<string>tg</string>
+          -		<string>twitter</string>
+          -		<string>youtube</string>
+          -	</array>
+          +	<!-- Offline variant 2026-12-20: no inbound routes or app queries. -->
+           	<key>UIApplicationSceneManifest</key>
+           	<dict>
+           		<key>UIApplicationSupportsMultipleScenes</key>
+          diff --git a/ios/Packages/Components/Sources/OfflineAmount.swift b/ios/Packages/Components/Sources/OfflineAmount.swift
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..ad64b46b0339fcff7c2e51684645db1553bec818
+          --- /dev/null
+          +++ b/ios/Packages/Components/Sources/OfflineAmount.swift
+          @@ -0,0 +1,41 @@
+          +// Gem Wallet offline variant, modified 2026-12-20.
+          +import Foundation
+          +
+          +public enum OfflineAmount {
+          +    public static func canSubmit(address: String, amount: String, places: Int) -> Bool {
+          +        let recipient = address.trimmingCharacters(in: .whitespacesAndNewlines)
+          +        guard !recipient.isEmpty, recipient.count <= 256,
+          +              !recipient.contains(where: { $0.isWhitespace }),
+          +              let quantity = parse(amount, places: places)
+          +        else { return false }
+          +        return quantity > 0
+          +    }
+          +
+          +    public static func parse(_ input: String, places: Int) -> Decimal? {
+          +        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+          +            .replacingOccurrences(of: ",", with: ".")
+          +        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+          +        guard (1...2).contains(parts.count), (1...15).contains(parts[0].count),
+          +              parts.count == 1 || (!parts[1].isEmpty && parts[1].count <= places),
+          +              parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } })
+          +        else { return nil }
+          +        return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
+          +    }
+          +}
+          +
+          +public struct OfflineTaps {
+          +    private var times: [TimeInterval] = []
+          +    private var previous: String?
+          +
+          +    public init() {}
+          +
+          +    public mutating func register(_ id: String, now: TimeInterval) -> Bool {
+          +        if previous != id { times.removeAll() }
+          +        previous = id
+          +        times.removeAll { now - $0 > 5 || now < $0 }
+          +        times.append(now)
+          +        guard times.count == 10 else { return false }
+          +        times.removeAll()
+          +        return true
+          +    }
+          +}
+          PATCH
+          git apply --check "$RUNNER_TEMP/offline.patch"
+          git apply "$RUNNER_TEMP/offline.patch"
+          cat > "$RUNNER_TEMP/Tests.swift" <<'CHECKS'
+          import Foundation
+
+          @main
+          enum Checks {
+              static func main() {
+                  var taps = OfflineTaps()
+                  for index in 0..<9 { precondition(!taps.register("USDT", now: Double(index) / 2)) }
+                  precondition(taps.register("USDT", now: 5))
+                  precondition(!taps.register("USDT", now: 5.1))
+                  for index in 0..<10 { precondition(!taps.register("BTC", now: Double(index) * 0.6 + 6)) }
+                  for index in 0..<9 { precondition(!taps.register("TRX", now: Double(index) / 10 + 13)) }
+                  precondition(!taps.register("USDT", now: 14))
+                  precondition(OfflineAmount.parse("100", places: 6) == 100)
+                  precondition(OfflineAmount.parse("0,000001", places: 6) == Decimal(1) / 1000000)
+                  precondition(OfflineAmount.parse("0.000000000000000001", places: 18) != nil)
+                  for invalid in ["", "1e4", "-1", "10.1.0", "nan", ".", "1.", "0.0000001"] {
+                      precondition(OfflineAmount.parse(invalid, places: 6) == nil)
+                  }
+                  let sample = "local-test-input"
+                  precondition(OfflineAmount.canSubmit(address: sample, amount: "1,25", places: 6))
+                  precondition(!OfflineAmount.canSubmit(address: sample, amount: "0", places: 6))
+                  precondition(!OfflineAmount.canSubmit(address: "  ", amount: "10", places: 6))
+                  precondition(!OfflineAmount.canSubmit(address: "a b", amount: "10", places: 6))
+                  print("Offline input checks passed")
+              }
+          }
+          CHECKS
+          xcrun swiftc ios/Packages/Components/Sources/OfflineAmount.swift "$RUNNER_TEMP/Tests.swift" -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check"
+          xcrun swiftc -frontend -parse ios/Gem/App.swift ios/Features/Wallet/Sources/Scenes/WalletScene.swift ios/Features/Transfer/Sources/Scenes/RecipientScene.swift
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
+      - name: Restore compiled iPhone core and generated Swift
+        id: core
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: gemstone-v1-arm64-xcode27.2-e2221abd49b788bfddf2f4ab32c4ddb9fea832ef
+          path: |
+            core/target/aarch64-apple-ios/release/libgemstone.a
+            ios/Packages/Gemstone/Sources/Gemstone/Gemstone.swift
+            ios/Packages/Gemstone/Sources/GemstoneFFI/include/GemstoneFFI.h
+      - name: Build iPhone core once
+        if: steps.core.outputs.cache-hit != 'true'
+        working-directory: ios
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          just install-toolchains
+          just generate-stone release
+      - name: Cache core even if the app later needs fixes
+        if: steps.core.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: gemstone-v1-arm64-xcode27.2-e2221abd49b788bfddf2f4ab32c4ddb9fea832ef
+          path: |
+            core/target/aarch64-apple-ios/release/libgemstone.a
+            ios/Packages/Gemstone/Sources/Gemstone/Gemstone.swift
+            ios/Packages/Gemstone/Sources/GemstoneFFI/include/GemstoneFFI.h
+      - name: Build original Gem target for iPhone
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          test -s ../core/target/aarch64-apple-ios/release/libgemstone.a
+          just spm-resolve
+          xcodebuild -quiet -project Gem.xcodeproj -scheme Gem -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -archivePath build/Gem.xcarchive CODE_SIGNING_ALLOWED=NO \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone SWIFT_COMPILATION_MODE=incremental \
+            DEBUG_INFORMATION_FORMAT=dwarf archive
+      - name: Validate bundle ID and package unsigned app
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          mkdir -p build/output/Payload
+          app=build/output/Payload/Gem.app
+          ditto build/Gem.xcarchive/Products/Applications/Gem.app "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = com.gemwallet.ios
+          file "$app/Gem" | grep -E 'Mach-O.*arm64'
+          cd build/output
+          zip -qry Gem-Offline-unsigned.ipa Payload
+          unzip -tq Gem-Offline-unsigned.ipa
+          shasum -a 256 Gem-Offline-unsigned.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Gem-Offline-unsigned-IPA
+          path: ios/build/output/Gem-Offline-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
